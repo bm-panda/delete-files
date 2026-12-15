@@ -159,6 +159,213 @@ def parse_size_text(text):
     return int(float(m.group(1)) * SIZE_UNITS[m.group(2).upper()])
 
 
+def normalize_extensions(text):
+    """把扩展名输入规范成小写带点列表（兼容中文逗号与 *.ext 写法）。"""
+    result = []
+    for piece in (text or "").replace("，", ",").split(","):
+        ext = piece.strip()
+        if not ext:
+            continue
+        if ext.startswith("*."):
+            ext = ext[1:]
+        if not ext.startswith("."):
+            ext = "." + ext
+        result.append(ext.lower())
+    return result
+
+
+def go_ext(name):
+    """与 Go filepath.Ext 一致：取最后一个点起的后缀（以点开头的文件名也视为扩展名）。"""
+    idx = name.rfind(".")
+    return name[idx:] if idx >= 0 else ""
+
+
+def parse_size_arg(text):
+    """与 deletor 的 ToBytes 一致，解析 10kb / 1mb / 10b 等。"""
+    s = re.sub(r"\s+", "", str(text).lower())
+    m = re.match(r"^(\d+(?:\.\d+)?)([a-z]*)$", s)
+    if not m:
+        raise ValueError(f"无效的大小：{text}")
+    unit = m.group(2)
+    units = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
+    if unit not in units:
+        raise ValueError(f"unknown unit of measurement: {unit}")
+    return int(float(m.group(1)) * units[unit])
+
+
+def parse_duration_seconds(text):
+    """与 deletor 的 ParseTimeDuration 一致；返回 None 表示条件未启用。"""
+    s = str(text).strip().lower()
+    idx = 0
+    while idx < len(s) and s[idx].isdigit():
+        idx += 1
+    if idx == 0:
+        return None
+    num = int(s[:idx])
+    unit = s[idx:].strip()
+    multipliers = {
+        "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+        "d": 86400, "day": 86400, "days": 86400,
+        "w": 604800, "week": 604800, "weeks": 604800,
+        "mo": 2592000, "month": 2592000, "months": 2592000,
+        "y": 31536000, "year": 31536000, "years": 31536000,
+    }
+    if unit not in multipliers:
+        raise ValueError(f"unknown time unit: {unit}")
+    return num * multipliers[unit]
+
+
+def _is_excluded(name, path, patterns):
+    """与 deletor 的 ExcludeFilter 一致：路径目录段命中或文件名前缀命中即排除。"""
+    slash = path.replace("\\", "/")
+    for pattern in patterns:
+        if pattern + "/" in slash:
+            return True
+        if name.startswith(pattern):
+            return True
+    return False
+
+
+def _iter_file_entries(folder, recursive):
+    base = os.path.normpath(str(folder))
+    if not recursive:
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            yield entry
+                    except OSError:
+                        continue
+        except OSError:
+            return
+        return
+    stack = [base]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(entry.path)
+            else:
+                yield entry
+
+
+def match_files(cfg, folder):
+    """脚本侧按条件筛选文件（扩展名大小写不敏感），返回 ([(path, bytes)], error)。
+
+    deletor 的 -e 会把用户扩展名转小写、却用原始大小写扩展名比较，
+    .LOG / ._UG#_Store 这类文件永远匹配不到，所以带扩展名条件时由本函数兜底。
+    """
+    min_size = max_size = 0
+    if cfg.size_mode == "on":
+        try:
+            if cfg.min_size:
+                min_size = parse_size_arg(cfg.min_size)
+            if cfg.max_size:
+                max_size = parse_size_arg(cfg.max_size)
+        except ValueError as exc:
+            return None, f"大小格式无效：{exc}"
+
+    now = time.time()
+    older_thr = newer_thr = None
+    try:
+        if cfg.time_mode in ("older", "both") and cfg.older:
+            sec = parse_duration_seconds(cfg.older)
+            if sec is not None:
+                older_thr = now - sec
+        if cfg.time_mode in ("newer", "both") and cfg.newer:
+            sec = parse_duration_seconds(cfg.newer)
+            if sec is not None:
+                newer_thr = now - sec
+    except ValueError as exc:
+        return None, f"时间格式无效：{exc}"
+
+    ext_set = set(normalize_extensions(cfg.extensions))
+    patterns = [p.strip() for p in (cfg.exclude or "").split(",") if p.strip()]
+    results = []
+    for entry in _iter_file_entries(folder, cfg.recursive):
+        name = entry.name
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        path = entry.path
+        if _is_excluded(name, path, patterns):
+            continue
+        if ext_set and go_ext(name).lower() not in ext_set:
+            continue
+        if cfg.size_mode == "on":
+            if max_size > 0 and st.st_size > max_size:
+                continue
+            if min_size > 0 and st.st_size < min_size:
+                continue
+        mtime = st.st_mtime
+        if older_thr is not None and newer_thr is not None:
+            start, end = older_thr, newer_thr
+            if end < start:
+                start, end = end, start
+            if mtime < start or mtime > end:
+                continue
+        else:
+            if older_thr is not None and not (mtime < older_thr):
+                continue
+            if newer_thr is not None and not (mtime > newer_thr):
+                continue
+        results.append((path, st.st_size))
+    return results, ""
+
+
+def python_delete(paths, trash):
+    """Python 侧兜底删除；trash=True 走 Shell 回收站，绝不退化成物理删除。"""
+    if not paths:
+        return
+    if not trash:
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return
+    try:
+        import ctypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", ctypes.c_void_p),
+                ("wFunc", ctypes.c_uint),
+                ("pFrom", ctypes.c_void_p),
+                ("pTo", ctypes.c_void_p),
+                ("fFlags", ctypes.c_ushort),
+                ("fAnyOperationsAborted", ctypes.c_int),
+                ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", ctypes.c_wchar_p),
+            ]
+
+        shell32 = ctypes.windll.shell32
+        for start in range(0, len(paths), 100):
+            batch = [os.path.normpath(os.path.abspath(p)) for p in paths[start:start + 100]]
+            buf = ctypes.create_unicode_buffer("\0".join(batch) + "\0")
+            op = SHFILEOPSTRUCTW()
+            op.wFunc = 3                  # FO_DELETE
+            op.pFrom = ctypes.cast(buf, ctypes.c_void_p)
+            op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400
+            # FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+            shell32.SHFileOperationW(ctypes.byref(op))
+    except Exception:
+        pass
+
+
 _EXIT_OK = True
 
 
@@ -261,8 +468,9 @@ class Deletor:
     def build_args(self, cfg, folder, log_dir):
         """组装命令行。参数顺序是契约：--log-json 与其目录必须是最后两个 token。"""
         args = [self.binary, "-cli", "-d", os.path.normpath(str(folder))]
-        if cfg.extensions:
-            args += ["-e", cfg.extensions]
+        extensions = normalize_extensions(cfg.extensions)
+        if extensions:
+            args += ["-e", ",".join(extensions)]
         if cfg.size_mode == "on":
             if cfg.min_size:
                 args += ["--min-size", cfg.min_size]
@@ -290,6 +498,26 @@ class Deletor:
 
     def clean_one(self, cfg, folder, log_dir):
         """清理单个文件夹，返回 dict(paths, freed_bytes, stdout, rc, error)。"""
+        ext_set = set(normalize_extensions(cfg.extensions))
+        py_paths, py_bytes = [], 0
+        if ext_set:
+            rows, match_error = match_files(cfg, folder)
+            if match_error:
+                return {"paths": [], "freed_bytes": 0, "stdout": "", "rc": -1,
+                        "error": match_error}
+            if cfg.preview:
+                # preview 不走 deletor：其 -e 大小写敏感会漏掉含大写字母扩展名的文件
+                paths = [p for p, _ in rows]
+                return {"paths": paths, "freed_bytes": sum(sz for _, sz in rows),
+                        "stdout": "", "rc": 0, "error": ""}
+            # deletor 的 -e 无法匹配含大写字母的扩展名（.LOG / ._UG#_Store），脚本兜底删除
+            upper = [(p, sz) for p, sz in rows
+                     if go_ext(os.path.basename(p)) != go_ext(os.path.basename(p)).lower()]
+            if upper:
+                py_paths = [p for p, _ in upper]
+                py_bytes = sum(sz for _, sz in upper)
+                python_delete(py_paths, cfg.trash)   # 先删，后续 -prune-empty 才能清空空目录
+
         args = self.build_args(cfg, folder, log_dir)
         kw = {"capture_output": True, "cwd": str(log_dir), "timeout": DELETOR_TIMEOUT}
         if cfg.preview:
@@ -316,6 +544,11 @@ class Deletor:
             size = sum(parse_size_text(s) for s, _ in rows)
         else:
             paths, size = read_json_log(log_dir)
+            if py_paths:
+                seen = set(py_paths)
+                paths = py_paths + [p for p in paths if p not in seen]
+                size += py_bytes
+                append_log_entries(log_dir, upper)
         return {"paths": paths, "freed_bytes": size, "stdout": out, "rc": 0, "error": ""}
 
     @staticmethod
@@ -369,6 +602,40 @@ def read_json_log(log_dir):
         if isinstance(nbytes, int) and not isinstance(nbytes, bool):
             total += nbytes
     return paths, total
+
+
+def format_log_size(num):
+    """与 deletor 日志里的 size 字段格式一致。"""
+    units = (("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024))
+    for unit, base in units:
+        if num >= base:
+            return f"{num / base:.2f} {unit}"
+    return f"{int(num)} B"
+
+
+def append_log_entries(log_dir, entries):
+    """把脚本侧兜底删除的记录并入 deletor.json，保持日志完整可回溯。"""
+    target = Path(log_dir) / "deletor.json"
+    existing = []
+    if target.exists():
+        try:
+            data = json.loads(target.read_text("utf-8"))
+            if isinstance(data, list):
+                existing = data
+        except (OSError, json.JSONDecodeError):
+            return
+    seen = {item.get("path") for item in existing if isinstance(item, dict)}
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    for path, nbytes in entries:
+        if path in seen:
+            continue
+        existing.append({"path": path, "size": format_log_size(nbytes),
+                         "bytes": nbytes, "deleted_at": stamp})
+    try:
+        target.write_text(json.dumps(existing, ensure_ascii=False, indent="\t"),
+                          encoding="utf-8")
+    except OSError:
+        pass
 
 
 def tail_line(stdout_text):

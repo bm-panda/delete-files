@@ -3,8 +3,8 @@
 [bmscriptsbox.info]
 id = "7f3c1a92-4b6d-4e15-9c8f-2a6d5e7b1c34"
 name = "文件删除助手"
-desc = "按条件批量清理文件的 Python 脚本，基于deletor实现，支持扩展名/大小/时间筛选、递归与空目录清理，预览/回收站/永久删除三档，可定时任务并回传删除清单，兼容不忙脚本盒子"
-version = "1.0.0"
+desc = "文件批量删除与按条件清理工具 | 按扩展名/大小/修改时间筛选，支持递归子目录、空文件夹清理，预览/送回收站/永久删除三档，可定时清理并回传删除清单"
+version = "1.1.0"
 icon = "icon/logo.png"
 
 [bmscriptsbox.runtime]
